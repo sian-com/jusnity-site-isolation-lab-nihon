@@ -12,6 +12,7 @@ import secrets
 import shutil
 import struct
 import sys
+import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -21,15 +22,17 @@ VARIANT = "hardened-solution"
 SEED_DIR = "/opt/lab_seed"
 SITES_ROOT = "/srv/sites"
 SITE_IDS = ("site_a", "site_b", "site_c")
-# 修正（権限層）：サイトごとのプログラム実行ユーザー（このラボでプログラムが動くのは site_a だけ）
-SITE_RUNTIME_UID = {"site_a": 10001}
+# 修正（権限層）：サイトごとの専用実行 UID を割り当て、root や他コンテナ（monitor 等）から private/ を分離する
+SITE_RUNTIME_UID = {"site_a": 10001, "site_b": 10002, "site_c": 10003}
 
 ADMIN_USER = "lab_admin"
 ADMIN_PASSWORD = os.environ.get("LAB_ADMIN_PASSWORD", "demo_admin_pass_change_me")
 # Demo TOTP key (RFC 6238, HMAC-SHA1, 30s, 6 digits). Teaching value only.
 ADMIN_TOTP_KEY = os.environ.get("LAB_ADMIN_TOTP_KEY", "lab-demo-totp-key-change-me").encode()
 
+STATE_LOCK = threading.Lock()
 SESSIONS: dict[str, dict] = {}
+AUTH_STATE = {"last_totp_step": -1}
 SESSION_TTL = 900
 
 
@@ -44,11 +47,16 @@ def totp_at(key: bytes, counter: int) -> str:
     return f"{code:06d}"
 
 
-def totp_ok(otp: str) -> bool:
+def match_totp_step(otp) -> int | None:
     if not isinstance(otp, str) or len(otp) != 6 or not otp.isdigit():
-        return False
+        return None
     now = int(time.time() // 30)
-    return any(hmac.compare_digest(totp_at(ADMIN_TOTP_KEY, now + d), otp) for d in (-1, 0, 1))
+    matched = None
+    for d in (-1, 0, 1):
+        step = now + d
+        if hmac.compare_digest(totp_at(ADMIN_TOTP_KEY, step), otp):
+            matched = step
+    return matched
 
 
 def apply_site_permissions(site: str) -> None:
@@ -116,7 +124,8 @@ class Handler(BaseHTTPRequestHandler):
         auth = self.headers.get("Authorization", "")
         if not auth.startswith("Bearer "):
             return None
-        s = SESSIONS.get(auth[7:].strip())
+        with STATE_LOCK:
+            s = SESSIONS.get(auth[7:].strip())
         if not s or s["exp"] < time.time():
             return None
         return s
@@ -152,27 +161,28 @@ class Handler(BaseHTTPRequestHandler):
             self._send(400, {"error": "bad_request"})
             return
 
-        user_ok = hmac.compare_digest(str(req.get("username", "")), ADMIN_USER)
-        pass_ok = hmac.compare_digest(str(req.get("password", "")), ADMIN_PASSWORD)
-        if not (user_ok and pass_ok):
-            log("admin login denied reason=bad_credentials")
+        username = req.get("username")
+        password = req.get("password")
+        otp = req.get("otp")
+        user_ok = isinstance(username, str) and hmac.compare_digest(username, ADMIN_USER)
+        pass_ok = isinstance(password, str) and hmac.compare_digest(password, ADMIN_PASSWORD)
+        # 修正（認証層）：MFA（TOTP）を必須にし、エラー応答を統一してパスワード検証オラクルと同一 TOTP のリプレイを防ぐ
+        step = match_totp_step(otp)
+        allowed = False
+        token = ""
+        with STATE_LOCK:
+            if user_ok and pass_ok and step is not None and step > AUTH_STATE["last_totp_step"]:
+                AUTH_STATE["last_totp_step"] = step
+                token = secrets.token_urlsafe(24)
+                SESSIONS[token] = {"user": ADMIN_USER, "exp": time.time() + SESSION_TTL, "mfa": True}
+                allowed = True
+
+        if not allowed:
+            log("admin login denied")
             self._send(401, {"error": "invalid_credentials"})
             return
 
-        otp = req.get("otp")
-        # 修正（認証層）：MFA（TOTP）を必須にする。otp が無い・形式が違う・値が違う場合はすべて 401。
-        if not isinstance(otp, str) or not otp:
-            log("admin login denied reason=mfa_required")
-            self._send(401, {"error": "mfa_required"})
-            return
-        if not totp_ok(otp):
-            log("admin login denied reason=bad_otp")
-            self._send(401, {"error": "invalid_otp"})
-            return
-
-        token = secrets.token_urlsafe(24)
-        SESSIONS[token] = {"user": ADMIN_USER, "exp": time.time() + SESSION_TTL, "mfa": True}
-        log("admin login allowed mfa=True")
+        log(f"admin login allowed mfa=True step={step}")
         self._send(200, {"token": token, "expires_in": SESSION_TTL})
 
 

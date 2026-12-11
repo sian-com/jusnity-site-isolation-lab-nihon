@@ -18,6 +18,9 @@ services:
       - site_a_data:/srv/sites/site_a
       - site_b_data:/srv/sites/site_b
       - site_c_data:/srv/sites/site_c
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
     healthcheck:
       test: ["CMD", "python3", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/ready', timeout=2).status == 200 else 1)"]
       interval: 2s
@@ -34,7 +37,7 @@ services:
     # 修正（権限層）：専用の非 root ユーザー（Dockerfile の USER 10001）で動かし、余計な権限を落とす
     read_only: true
     tmpfs:
-      - /tmp
+      - /tmp:noexec,nosuid,nodev
     cap_drop:
       - ALL
     security_opt:
@@ -55,6 +58,8 @@ services:
       - site_a_data:/srv/sites/site_a:ro
       - site_b_data:/srv/sites/site_b:ro
       - site_c_data:/srv/sites/site_c:ro
+    security_opt:
+      - no-new-privileges:true
     depends_on:
       admin:
         condition: service_healthy

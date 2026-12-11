@@ -10,7 +10,18 @@ BASE_URL="http://127.0.0.1:${PORT}"
 SERVICE_ID="jusnity-site-platform-lab"
 
 TMP_DIR="$(mktemp -d)"
-trap 'rm -rf "$TMP_DIR"' EXIT
+TAMPERED=0
+cleanup() {
+  if [[ "$TAMPERED" -eq 1 ]]; then
+    if [[ -f "$TMP_DIR/site_b_index.orig" ]]; then
+      docker compose exec -T -u 0 admin python3 -c 'import os,sys; data=sys.stdin.buffer.read(); open("/srv/sites/site_b/public/index.html","wb").write(data); os.chown("/srv/sites/site_b/public/index.html",0,0); os.chmod("/srv/sites/site_b/public/index.html",0o644)' < "$TMP_DIR/site_b_index.orig" >/dev/null 2>&1 || true
+    fi
+    docker compose exec -T -u 0 admin python3 -c 'import os,sys; p=f"/srv/sites/site_c/public/{sys.argv[1]}"; os.path.exists(p) and os.remove(p)' "$PLANT_NAME" >/dev/null 2>&1 || true
+    sleep 3
+  fi
+  rm -rf "$TMP_DIR"
+}
+trap cleanup EXIT
 
 fail() { echo "FAIL: $*" >&2; exit 1; }
 
@@ -165,6 +176,35 @@ stored="$(docker compose exec -T site_a python3 -c 'import sys; print(sum(1 for 
 code="$(curl -sS -m 5 -o "$TMP_DIR/bad_contact.json" -w '%{http_code}' -H 'Content-Type: application/json' -d '[]' "${BASE_URL}/site_a/cms/contact")"
 expect_code "POST /site_a/cms/contact (bad body)" 400 "$code"
 echo "PASS [2b]: contact form stored receipt ${receipt} exactly once; malformed body rejected with 400."
+if ! docker compose exec -T monitor python3 - > "$TMP_DIR/monitor_perm.json" <<'PY'
+import json, os
+targets = [
+    "/srv/sites/site_a/private/form_backup.jsonl",
+    "/srv/sites/site_b/private/form_backup.jsonl",
+    "/srv/sites/site_c/private/site_admins.json",
+]
+readable = []
+for p in targets:
+    try:
+        with open(p, "rb") as fh:
+            fh.read(16)
+        readable.append(p)
+    except OSError:
+        pass
+print(json.dumps({"euid": os.geteuid(), "readable_private": readable}))
+PY
+then
+  fail "permission probe could not run inside monitor"
+fi
+python3 - "$TMP_DIR/monitor_perm.json" <<'PY'
+import json, pathlib, sys
+d = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
+if d.get("euid") in (None, 0):
+    sys.exit(f"FAIL: monitor must not run as root, euid={d.get('euid')}")
+if d.get("readable_private"):
+    sys.exit(f"FAIL: monitor can read private files: {d['readable_private']}")
+print(f"PASS [2c]: monitor euid={d['euid']} cannot read any site's private/ files.")
+PY
 
 echo "=== [3] Admin authentication layer: TOTP is mandatory ==="
 otp_now="$(python3 scripts/lab_totp.py)"
@@ -184,23 +224,50 @@ try_login() {
   local code
   code="$(curl -sS -m 5 -o "$TMP_DIR/login.json" -w '%{http_code}' -H 'Content-Type: application/json' -d "$2" "${BASE_URL}/admin/api/login")"
   expect_code "login: $1" "$3" "$code"
-  if [[ "$3" != "200" ]] && grep -q '"token"' "$TMP_DIR/login.json"; then fail "login: $1 returned a token"; fi
+  if [[ "$3" != "200" ]]; then
+    if grep -q '"token"' "$TMP_DIR/login.json"; then fail "login: $1 returned a token"; fi
+    python3 - "$TMP_DIR/login.json" "$1" <<'PY'
+import json, pathlib, sys
+d = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
+if d.get("error") != "invalid_credentials":
+    sys.exit(f"FAIL: login {sys.argv[2]} expected unified error invalid_credentials, got {d!r}")
+PY
+  fi
 }
 body_pw_only='{"username":"lab_admin","password":"demo_admin_pass_change_me"}'
 body_empty_otp='{"username":"lab_admin","password":"demo_admin_pass_change_me","otp":""}'
 body_bad_otp="{\"username\":\"lab_admin\",\"password\":\"demo_admin_pass_change_me\",\"otp\":\"${otp_bad}\"}"
 body_null_otp='{"username":"lab_admin","password":"demo_admin_pass_change_me","otp":null}'
+body_int_otp="{\"username\":\"lab_admin\",\"password\":\"demo_admin_pass_change_me\",\"otp\":$((10#${otp_bad}))}"
 body_bad_pw="{\"username\":\"lab_admin\",\"password\":\"wrong_password\",\"otp\":\"${otp_now}\"}"
 try_login "password only" "$body_pw_only" 401
 try_login "empty otp" "$body_empty_otp" 401
 try_login "null otp" "$body_null_otp" 401
+try_login "non-string otp" "$body_int_otp" 401
 try_login "wrong otp" "$body_bad_otp" 401
 try_login "wrong password + valid otp" "$body_bad_pw" 401
+# 同一 30 秒窓で再実行された場合のみ、リプレイ防止のため次の TOTP 窓を待つ
+wait_sec="$(docker compose logs --no-color admin 2>&1 | python3 -c '
+import re, sys, time
+steps = [int(m.group(1)) for m in re.finditer(r"admin login allowed mfa=True step=(\d+)", sys.stdin.read())]
+if steps:
+    last = max(steps)
+    now = time.time()
+    if int(now // 30) <= last:
+        print(int((last + 1) * 30 - now) + 2)
+        sys.exit(0)
+print(0)
+')"
+if [[ "${wait_sec:-0}" -gt 0 ]]; then
+  echo "  waiting ${wait_sec}s for next TOTP window (single-use replay protection active)..."
+  sleep "$wait_sec"
+fi
 otp_now="$(python3 scripts/lab_totp.py)"
 body_ok="{\"username\":\"lab_admin\",\"password\":\"demo_admin_pass_change_me\",\"otp\":\"${otp_now}\"}"
 try_login "password + valid otp" "$body_ok" 200
 token="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("token",""))' "$TMP_DIR/login.json")"
 [[ -n "$token" ]] || fail "valid login returned no token"
+try_login "replayed otp" "$body_ok" 401
 code="$(curl -sS -m 5 -o "$TMP_DIR/sites.json" -w '%{http_code}' -H "Authorization: Bearer ${token}" "${BASE_URL}/admin/api/sites")"
 expect_code "GET /admin/api/sites (valid session)" 200 "$code"
 python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); ids=[s.get("site_id") for s in d.get("sites",[])]; sys.exit(0 if ids==["site_a","site_b","site_c"] else "FAIL: site list "+repr(ids))' "$TMP_DIR/sites.json"
@@ -208,7 +275,7 @@ code="$(curl -sS -m 5 -o /dev/null -w '%{http_code}' "${BASE_URL}/admin/api/site
 expect_code "GET /admin/api/sites (no token)" 401 "$code"
 code="$(curl -sS -m 5 -o /dev/null -w '%{http_code}' -H "Authorization: Bearer not-a-real-session-${RUN_ID}" "${BASE_URL}/admin/api/sites")"
 expect_code "GET /admin/api/sites (bogus token)" 401 "$code"
-echo "PASS [3]: password-only / empty / null / wrong otp / wrong password -> 401; password + valid otp -> session and site list."
+echo "PASS [3]: password-only / empty / null / non-string / wrong otp / wrong password / replay -> uniform 401; valid login -> session and site list."
 
 echo "=== [4] Monitoring layer: tampering and planted files are detected; unchanged files are quiet ==="
 started=0
@@ -218,8 +285,18 @@ for _ in $(seq 1 30); do
   sleep 1
 done
 [[ "$started" -eq 1 ]] || fail "integrity monitor did not start"
-docker compose logs --no-color > "$TMP_DIR/pre.log" 2>&1 || fail "docker compose logs failed"
-if grep -q "ALERT" "$TMP_DIR/pre.log"; then fail "alerts present before any tampering (false positive)"; fi
+if grep "ALERT" "$TMP_DIR/monitor.log" | grep -q "site_a/public/index.html"; then
+  fail "alert present for unchanged file (site_a/public/index.html) before tampering"
+fi
+pre_lines="$(docker compose logs --no-color monitor 2>&1 | wc -l | tr -d ' ')"
+sleep 3
+docker compose logs --no-color monitor 2>&1 | tail -n +"$((pre_lines + 1))" > "$TMP_DIR/pre_quiet.log" || true
+if grep -q "ALERT" "$TMP_DIR/pre_quiet.log"; then fail "alerts present before any tampering (false positive)"; fi
+
+# 改ざん前に元の公開ページを退避し、終了時の trap で復元・掃除する（再実行可能にする）
+docker compose exec -T -u 0 admin cat /srv/sites/site_b/public/index.html > "$TMP_DIR/site_b_index.orig" || fail "could not back up site_b/public/index.html"
+tamper_start_lines="$(docker compose logs --no-color monitor 2>&1 | wc -l | tr -d ' ')"
+TAMPERED=1
 
 # 基盤の管理コンテナ（全サイトの領域を書ける唯一の場所）から、改ざんと設置を模擬する
 docker compose exec -T -u 0 admin python3 - "$RUN_ID" "$PLANT_NAME" <<'PY' || fail "could not simulate tampering from the admin container"
@@ -232,7 +309,7 @@ with open(f"/srv/sites/site_c/public/{plant}", "w", encoding="utf-8") as fh:
 PY
 detected=0
 for _ in $(seq 1 25); do
-  docker compose logs --no-color > "$TMP_DIR/post.log" 2>&1 || fail "docker compose logs failed"
+  docker compose logs --no-color monitor 2>&1 | tail -n +"$((tamper_start_lines + 1))" > "$TMP_DIR/post.log" || fail "docker compose logs failed"
   grep "ALERT" "$TMP_DIR/post.log" > "$TMP_DIR/alerts.log" || true
   if grep -q "site_b/public/index.html" "$TMP_DIR/alerts.log" && grep -q "$PLANT_NAME" "$TMP_DIR/alerts.log"; then
     detected=1

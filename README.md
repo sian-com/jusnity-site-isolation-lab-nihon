@@ -98,6 +98,15 @@ docker compose down -v
 
 `verify_fixed.sh` は4つの層を別々に確かめます（どれか1層の修正を戻すと、その層の検査で終了コード `1` になります）。各層で、攻撃が届かないことと正常な操作が壊れていないことの両方を見ます。
 
+## `solution` ブランチの修正内容
+
+| 層 | 修正したファイル | 修正の中身 |
+|---|---|---|
+| 構成層（区画の分離） | `docker-compose.yml` | 共通の `lab_shared_sites` をやめ、サイトごとの名前付きボリューム（`site_a_data`・`site_b_data`・`site_c_data`）に分割。`site_a` には `site_a_data` だけをマウントし、全サイトを書き込みでマウントするのは基盤の管理サービス `admin` だけにした（gateway と monitor は読み取り専用） |
+| 権限層（ファイル権限） | `site_app/Dockerfile`、`platform_admin/app.py`、`docker-compose.yml` | `site_a` を UID 10001 の専用ユーザーで動かす。配置時に `public/` を root 所有（ディレクトリ 0755・ファイル 0644）、`private/` をそのサイトの実行ユーザーだけ（0700/0600）にする。あわせて `read_only`・`cap_drop: [ALL]`・`no-new-privileges` を付けた |
+| 認証層（管理画面の MFA） | `platform_admin/app.py` | `otp` が無い・空・形式違い・値違いのログインをすべて `401` にし、TOTP を必須にした |
+| 監視層（改ざん・設置の検知） | `monitor/monitor.py`、`docker-compose.yml` | 死活監視だけだった monitor を、各サイトの `public/` のハッシュを2秒おきに比べる方式に変え、変更・追加・削除ごとに `ALERT integrity change=... path=...` をログに出す |
+
 ## 教材の範囲（実装したこと・しなかったこと）
 
 - 確かめているのは、このラボの4つのコンテナの中で起きることだけです。ネットワークの分離、IdP 連携、ログの長期保管、警告の通知先（メール等）は実装していません。

@@ -1,6 +1,11 @@
-name: jusnity-lab-d83-main
+name: jusnity-lab-d83-solution
 
-# 学習用ラボ（架空データ・ローカル専用）。main は「共通のファイル基盤」を全サイトで共有する脆弱な構成。
+# 学習用ラボ（架空データ・ローカル専用）。solution はサイトごとに区画を分けた修正済みの構成。
+
+x-site-volumes-ro: &site_volumes_ro
+  - site_a_data:/srv/sites/site_a:ro
+  - site_b_data:/srv/sites/site_b:ro
+  - site_c_data:/srv/sites/site_c:ro
 
 services:
   admin:
@@ -9,8 +14,10 @@ services:
       LAB_ADMIN_PASSWORD: demo_admin_pass_change_me
       LAB_ADMIN_TOTP_KEY: lab-demo-totp-key-change-me
     volumes:
-      # 基盤の管理サービス（配置・管理用）。全サイトの領域を扱う。
-      - lab_shared_sites:/srv/sites
+      # 基盤の管理サービス（配置・管理用）だけが全サイトの領域を書き込みでマウントする
+      - site_a_data:/srv/sites/site_a
+      - site_b_data:/srv/sites/site_b
+      - site_c_data:/srv/sites/site_c
     healthcheck:
       test: ["CMD", "python3", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/ready', timeout=2).status == 200 else 1)"]
       interval: 2s
@@ -21,9 +28,17 @@ services:
     build: ./site_app
     environment:
       LAB_SITE_ID: site_a
+    # 修正（構成層）：サイトAのコンテナには、サイトA自身の領域だけをマウントする
     volumes:
-      # 脆弱性（構成）：サイトAのプログラムに、全サイト共通のファイル領域を丸ごと読み書きでマウントしている
-      - lab_shared_sites:/srv/sites
+      - site_a_data:/srv/sites/site_a
+    # 修正（権限層）：専用の非 root ユーザー（Dockerfile の USER 10001）で動かし、余計な権限を落とす
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
     depends_on:
       admin:
         condition: service_healthy
@@ -37,7 +52,9 @@ services:
     image: nginx:1.27-alpine
     volumes:
       - ./gateway/nginx.conf:/etc/nginx/conf.d/default.conf:ro
-      - lab_shared_sites:/srv/sites:ro
+      - site_a_data:/srv/sites/site_a:ro
+      - site_b_data:/srv/sites/site_b:ro
+      - site_c_data:/srv/sites/site_c:ro
     depends_on:
       admin:
         condition: service_healthy
@@ -48,10 +65,18 @@ services:
 
   monitor:
     build: ./monitor
-    environment:
-      LAB_GATEWAY_URL: http://gateway:8080
+    # 修正（監視層）：各サイトの公開ファイルを読み取り専用で見て、改ざん・追加・削除を検知する
+    volumes: *site_volumes_ro
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
     depends_on:
-      - gateway
+      admin:
+        condition: service_healthy
 
 volumes:
-  lab_shared_sites:
+  site_a_data:
+  site_b_data:
+  site_c_data:

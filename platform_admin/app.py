@@ -16,11 +16,13 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 SERVICE = "jusnity-site-platform-lab"
-VARIANT = "vulnerable-main"
+VARIANT = "hardened-solution"
 
 SEED_DIR = "/opt/lab_seed"
 SITES_ROOT = "/srv/sites"
 SITE_IDS = ("site_a", "site_b", "site_c")
+# 修正（権限層）：サイトごとのプログラム実行ユーザー（このラボでプログラムが動くのは site_a だけ）
+SITE_RUNTIME_UID = {"site_a": 10001}
 
 ADMIN_USER = "lab_admin"
 ADMIN_PASSWORD = os.environ.get("LAB_ADMIN_PASSWORD", "demo_admin_pass_change_me")
@@ -49,16 +51,40 @@ def totp_ok(otp: str) -> bool:
     return any(hmac.compare_digest(totp_at(ADMIN_TOTP_KEY, now + d), otp) for d in (-1, 0, 1))
 
 
+def apply_site_permissions(site: str) -> None:
+    """修正（権限層）：公開ファイルは基盤（root）所有の読み取り専用、private/ はそのサイトの実行ユーザーだけ。"""
+    base = os.path.join(SITES_ROOT, site)
+    os.chown(base, 0, 0)
+    os.chmod(base, 0o755)
+    for root, dirs, files in os.walk(os.path.join(base, "public")):
+        os.chown(root, 0, 0)
+        os.chmod(root, 0o755)
+        for f in files:
+            fp = os.path.join(root, f)
+            os.chown(fp, 0, 0)
+            os.chmod(fp, 0o644)
+    owner = SITE_RUNTIME_UID.get(site, 0)
+    for root, dirs, files in os.walk(os.path.join(base, "private")):
+        os.chown(root, owner, owner)
+        os.chmod(root, 0o700)
+        for f in files:
+            fp = os.path.join(root, f)
+            os.chown(fp, owner, owner)
+            os.chmod(fp, 0o600)
+
+
 def seed_sites() -> int:
-    """Copy the fictional seed files into the shared site storage (first boot only)."""
+    """Copy the fictional seed files into each site's own volume (first boot only)."""
     seeded = 0
     for site in SITE_IDS:
         dst = os.path.join(SITES_ROOT, site)
         flag = os.path.join(dst, ".lab_seeded")
         if not os.path.exists(flag):
             shutil.copytree(os.path.join(SEED_DIR, site), dst, dirs_exist_ok=True)
+            apply_site_permissions(site)
             with open(flag, "w", encoding="utf-8") as fh:
                 fh.write("seeded\n")
+            os.chmod(flag, 0o644)
         seeded += 1
     return seeded
 
@@ -134,16 +160,19 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         otp = req.get("otp")
-        # 脆弱性（main）：MFA は登録済みだが「任意」扱い。otp を送らなければパスワードだけで管理画面に入れる。
-        if otp not in (None, ""):
-            if not totp_ok(str(otp)):
-                log("admin login denied reason=bad_otp")
-                self._send(401, {"error": "invalid_otp"})
-                return
+        # 修正（認証層）：MFA（TOTP）を必須にする。otp が無い・形式が違う・値が違う場合はすべて 401。
+        if not isinstance(otp, str) or not otp:
+            log("admin login denied reason=mfa_required")
+            self._send(401, {"error": "mfa_required"})
+            return
+        if not totp_ok(otp):
+            log("admin login denied reason=bad_otp")
+            self._send(401, {"error": "invalid_otp"})
+            return
 
         token = secrets.token_urlsafe(24)
-        SESSIONS[token] = {"user": ADMIN_USER, "exp": time.time() + SESSION_TTL, "mfa": bool(otp)}
-        log(f"admin login allowed mfa={bool(otp)}")
+        SESSIONS[token] = {"user": ADMIN_USER, "exp": time.time() + SESSION_TTL, "mfa": True}
+        log("admin login allowed mfa=True")
         self._send(200, {"token": token, "expires_in": SESSION_TTL})
 
 
